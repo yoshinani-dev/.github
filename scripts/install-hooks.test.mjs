@@ -11,7 +11,7 @@ test('install keeps the original hook and its stdin, and safely follows a later 
   try {
     git('init');await mkdir(join(root,'prior hooks'));
     const path=join(root,'prior hooks/pre-push'), capture=join(root,'captured.json');
-    // A node hook receives the exact input and exits before the Notion network gate.
+    // A node hook receives the exact input and its failure must still block the push.
     const program='#!/usr/bin/env node\n(async()=>{let input="";for await(const c of process.stdin)input+=c;require("node:fs").writeFileSync('+JSON.stringify(capture)+',JSON.stringify({input,args:process.argv.slice(2)}));process.exit(42);})()';
     await writeFile(path,program,{mode:0o755});git('config','core.hooksPath','prior hooks');
     const commitHook=join(root,'prior hooks/pre-commit');await writeFile(commitHook,program,{mode:0o755});

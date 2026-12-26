@@ -11,11 +11,6 @@ export const id = value => String(value).replaceAll('-', '').toLowerCase();
 export const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const canonical = value => value.replace(/^git@github.com:/, '').replace(/^https:\/\/github.com\//, '').replace(/\.git$/, '').toLowerCase();
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-export function verifyGitHubManagement(pages) {
-  if (!Array.isArray(pages) || pages.some(page => !Array.isArray(page))) throw Error('github_inventory_unverified');
-  const issues = pages.flat().filter(item => !item.pull_request);
-  if (issues.length) throw Error('github_task_management_still_open: ' + issues.map(item => item.number).join(','));
-}
 const text = parts => (parts || []).map(p => p.plain_text ?? p.text?.content ?? '').join('');
 export function property(p) {
   if (!p) return null;
@@ -80,6 +75,9 @@ export async function confirm(api, storage, input) {
   const fingerprint = digest({ repo: input.repo, head: input.head, pageId: input.pageId, caseIds: input.caseIds, caseId: input.caseId, expected: input.expected, note: input.note });
   const prior = await storage.get(input.requestId);
   if (prior && prior.fingerprint !== fingerprint) throw Error('request_id_payload_changed');
+  // Keep the exact request across an outage, even before the first read.
+  // Never reset an uncertain append to a state from which it can be resent.
+  if (!prior) await storage.put(input.requestId, { ...input, fingerprint, status: 'pending' });
   const page = await api.api('pages/' + input.pageId);
   const related = verifyTarget(page, input.caseIds); verifyProperties(page, input.expected);
   const evidenceField = id(page.parent.data_source_id) === CASE_SOURCE ? '証拠メモ' : '説明';
@@ -140,6 +138,8 @@ async function save(path, value) {
 }
 async function main() {
   const args = process.argv.slice(2), command = args.shift();
+  // Old wrappers must never require credentials, a mapping, or network access.
+  if (command === 'verify' && args.includes('--pre-push')) return;
   const opt = name => { const n = args.indexOf('--' + name); return n < 0 ? undefined : args[n + 1]; };
   const cwd = resolve(opt('repo') || process.cwd());
   const repo = canonical(git(cwd, 'remote', 'get-url', 'origin'));
@@ -153,7 +153,46 @@ async function main() {
     put: (key, value) => save(join(directory, 'operations', key + '.json'), value),
     receipt: (head, value) => save(join(directory, 'receipts', head + '.json'), value),
   };
-  const api = new Notion(process.env.NOTION_API_KEY);
+  if (command === 'pending') {
+    const entries = await readdir(join(directory, 'operations')).catch(e => {
+      if (e.code === 'ENOENT') return [];
+      throw e;
+    });
+    const pending = [];
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      const op = await storage.get(name.slice(0, -5));
+      if (op?.repo === repo && op.status !== 'confirmed') {
+        pending.push({ requestId: op.requestId, head: op.head, status: op.status });
+      }
+    }
+    console.log(JSON.stringify(pending));
+    return;
+  }
+  // Open the connection only once the confirmation request is journaled.
+  let client;
+  const connect = () => client ??= new Notion(process.env.NOTION_API_KEY);
+  const api = {
+    api: (...args) => connect().api(...args),
+    blocks: (...args) => connect().blocks(...args),
+  };
+  if (command === 'retry') {
+    const requestId = opt('request-id');
+    if (!/^[a-f0-9-]{36}$/i.test(requestId || '')) throw Error('stable_uuid_request_id_required');
+    const result = await withOperationLock(join(directory, 'locks'), requestId, async () => {
+      const saved = await storage.get(requestId);
+      if (!saved || saved.requestId !== requestId || saved.repo !== repo ||
+          JSON.stringify(saved.caseIds) !== JSON.stringify(caseIds)) throw Error('request_or_mapping_changed');
+      const { head, pageId, caseId, expected, note } = saved;
+      if (saved.status === 'confirmed') {
+        await verify(api, saved, repo, head);
+        return saved;
+      }
+      return confirm(api, storage, { repo, head, pageId, caseIds, caseId, expected, note, requestId });
+    });
+    console.log(JSON.stringify({ ok: true, requestId, head: result.head }));
+    return;
+  }
   if (command === 'confirm') {
     const requestId = opt('request-id'); if (!/^[a-f0-9-]{36}$/i.test(requestId || '')) throw Error('stable_uuid_request_id_required');
     if (!opt('expected-file') || !opt('page') || !opt('note')) throw Error('page_expected_file_and_fact_note_required');
@@ -168,23 +207,10 @@ async function main() {
     const result = await withOperationLock(join(directory, 'locks'), requestId, () => confirm(api, storage, input));
     console.log(JSON.stringify({ ok: true, requestId, head, notion: 'https://app.notion.com/p/' + result.pageId }));
   } else if (command === 'verify') {
-    const heads = new Set([opt('head') || git(cwd, 'rev-parse', 'HEAD')]);
-    if (args.includes('--pre-push')) {
-      heads.clear(); let input = ''; for await (const chunk of process.stdin) input += chunk;
-      for (const line of input.trim().split('\n')) { const sha = line.split(/\s+/)[1]; if (sha && !/^0+$/.test(sha)) heads.add(sha); }
-    }
-    for (const head of heads) await verify(api, await file(join(directory, 'receipts', head + '.json')), repo, head);
-    const entries = await readdir(join(directory, 'operations')).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
-    for (const entry of entries) if (entry.endsWith('.json') && (await storage.get(entry.slice(0, -5)))?.status !== 'confirmed') throw Error('unresolved_notion_operation: ' + entry);
-    const github = execFileSync('gh', ['api', '--paginate', '--slurp', 'repos/' + repo + '/issues?state=open&per_page=100'], { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] });
-    verifyGitHubManagement(JSON.parse(github));
-    if (target.legacy_project_ids?.length) {
-      const query = 'query{' + target.legacy_project_ids.map((project, i) => 'p' + i + ':node(id:' + JSON.stringify(project) + '){...on ProjectV2{closed readme workflows(first:100){pageInfo{hasNextPage} nodes{enabled}}}}').join(' ') + '}';
-      const response = JSON.parse(execFileSync('gh', ['api', 'graphql', '-f', 'query=' + query], { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }));
-      if (response.errors || !response.data || Object.keys(response.data).length !== target.legacy_project_ids.length) throw Error('github_projects_unverified');
-      for (const p of Object.values(response.data)) if (!p?.closed || p.workflows.pageInfo.hasNextPage || p.workflows.nodes.some(w => w.enabled) || !target.case_urls.some(url => (p.readme || '').includes(url.match(/[a-f0-9]{32}/i)?.[0]))) throw Error('github_project_management_reenabled_or_unmapped');
-    }
+    const head = opt('head') || git(cwd, 'rev-parse', 'HEAD');
+    if (!/^[a-f0-9]{40,64}$/i.test(head)) throw Error('invalid_commit');
+    await verify(api, await file(join(directory, 'receipts', head + '.json')), repo, head);
     console.log('Notionの保存・再取得照合を確認しました。');
-  } else throw Error('usage: confirm --page ID --expected-file JSON --note FACT --request-id UUID | verify [--pre-push]');
+  } else throw Error('usage: confirm --page ID --expected-file JSON --note FACT --request-id UUID | pending | retry --request-id UUID | verify [--head SHA]');
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch(error => { console.error('Notion保存確認を完了できません: ' + error.message); process.exitCode = 1; });

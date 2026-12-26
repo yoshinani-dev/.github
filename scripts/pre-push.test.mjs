@@ -31,12 +31,21 @@ test('Jarvis works with or without an existing check', t => {
   assert.deepEqual(run(t, 'git@github.com:yoshinani-dev/jarvis.git'), [0, false]);
 });
 test('failed checks still block both repositories', t => {
-  for (const name of ['jarvis', 'yoshinani-cp']) {
+  for (const name of ['jarvis', 'yoshinani-cp', 'omd-cp']) {
     assert.deepEqual(run(t, 'git@github.com:yoshinani-dev/' + name + '.git', 9), [9, false]);
   }
 });
-test('other repositories and lookalikes retain the Notion gate', t => {
+test('all repositories push without Notion, including clients', t => {
   for (const path of ['other/jarvis', 'yoshinani-dev/jarvis-test', 'yoshinani-dev/yoshinani-brick']) {
-    assert.deepEqual(run(t, 'git@github.com:' + path + '.git'), [17, true]);
+    assert.deepEqual(run(t, 'git@github.com:' + path + '.git'), [0, false]);
   }
+});
+
+test('obsolete pre-push verifier exits without any repository or credentials', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'offline-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  copyFileSync(new URL('./notion-flow.mjs', import.meta.url), join(cwd, 'notion-flow.mjs'));
+  const result = spawnSync(process.execPath, ['notion-flow.mjs', 'verify', '--pre-push'],
+    { cwd, env: { PATH: '' }, input: refs, timeout: 3000 });
+  assert.equal(result.status, 0);
 });
