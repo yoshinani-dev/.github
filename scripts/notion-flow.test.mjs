@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { confirm, verify, verifyGitHubManagement, Notion, CASE_SOURCE, TASK_SOURCE } from './notion-flow.mjs';
+import { confirm, verify, Notion, CASE_SOURCE, TASK_SOURCE } from './notion-flow.mjs';
 
 function fixture() {
   const pageId = '1'.repeat(32), head = 'a'.repeat(40), operations = new Map(), receipts = new Map(), blocks = [];
@@ -41,7 +41,7 @@ test('a lost local journal cannot reuse a server-side request ID with different 
   const f=fixture();await confirm(f.api,f.storage,f.input);f.operations.clear();
   await assert.rejects(confirm(f.api,f.storage,{...f.input,note:'different'}),/payload_changed_in_notion/);assert.equal(f.writes(),1);
 });
-test('changed payload, changed Notion fields, a new commit, or missing evidence blocks completion', async () => {
+test('changed payload, changed Notion fields, a new commit, or missing evidence prevents false sync confirmation', async () => {
   const f = fixture(); await confirm(f.api, f.storage, f.input); const receipt = f.receipts.get(f.input.head);
   await assert.rejects(confirm(f.api, f.storage, { ...f.input, note: 'different' }), /payload_changed/);
   await assert.rejects(verify(f.api, receipt, f.input.repo, 'b'.repeat(40)), /receipt_required/);
@@ -58,10 +58,18 @@ test('Notion unavailability never confirms or retries a write automatically', as
   let calls = 0; const api = new Notion('private-test-value', async () => { calls++; throw Error('offline'); });
   await assert.rejects(api.api('pages/example', 'PATCH', {}), /unknown/); assert.equal(calls, 1);
 });
-test('GitHub task management cannot silently reappear and all issue pages are considered', () => {
-  assert.doesNotThrow(() => verifyGitHubManagement([[{ number: 1, pull_request: {} }], []]));
-  assert.throws(() => verifyGitHubManagement([[{ number: 1, pull_request: {} }], [{ number: 99 }]]), /still_open: 99/);
-  assert.throws(() => verifyGitHubManagement(null), /unverified/);
+test('outage before first read keeps the original request for a later retry', async () => {
+  const f = fixture();
+  const offline = { api: async () => { throw Error('offline'); } };
+  await assert.rejects(confirm(offline, f.storage, f.input), /offline/);
+  const saved = f.operations.get(f.input.requestId);
+  assert.equal(saved.status, 'pending');
+  assert.equal(f.writes(), 0);
+  assert.equal(f.receipts.size, 0);
+  await assert.rejects(confirm(f.api, f.storage, { ...f.input, note: 'other' }), /payload_changed/);
+  await confirm(f.api, f.storage, saved);
+  assert.equal(f.writes(), 1);
+  assert.equal(f.operations.get(f.input.requestId).status, 'confirmed');
 });
 test('Notion receipt lookup consumes every page and fails on a missing or repeated cursor', async () => {
   const requests = [];
